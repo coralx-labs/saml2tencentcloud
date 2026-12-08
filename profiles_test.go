@@ -15,7 +15,7 @@ func TestConfigureInteractiveDefaultProfileForLogin(t *testing.T) {
 	ctx := context.Background()
 	role := "qcs::cam::uin/123456789:roleName/ReadOnly"
 	provider := "qcs::cam::uin/123456789:saml-provider/CorporateIdP"
-	input := strings.Join([]string{role, provider, "ap-guangzhou", "work-session", "1800"}, "\n")
+	input := strings.Join([]string{"", role, provider, "ap-guangzhou", "work-session", "1800"}, "\n")
 	if code := run(ctx, []string{"configure"}, strings.NewReader(input), &out, &stderr, nil, store); code != 0 {
 		t.Fatalf("configure returned %d: %s", code, &stderr)
 	}

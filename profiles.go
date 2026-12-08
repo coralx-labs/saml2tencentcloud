@@ -23,8 +23,9 @@ const (
 var profileNamePattern = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,63}$`)
 
 type profileSettings struct {
-	RoleARN      string `json:"roleArn"`
-	PrincipalARN string `json:"principalArn"`
+	IDPURL       string `json:"idpUrl,omitempty"`
+	RoleARN      string `json:"roleArn,omitempty"`
+	PrincipalARN string `json:"principalArn,omitempty"`
 	Region       string `json:"region"`
 	SessionName  string `json:"sessionName,omitempty"`
 	Duration     int    `json:"durationSeconds,omitempty"`
@@ -35,8 +36,9 @@ func defaultSettings() profileSettings {
 }
 
 func (p *profileSettings) bindFlags(flags *flag.FlagSet) {
-	flags.StringVar(&p.RoleARN, "role-arn", p.RoleARN, "Tencent Cloud CAM role ARN")
-	flags.StringVar(&p.PrincipalARN, "principal-arn", p.PrincipalARN, "Tencent Cloud CAM SAML provider ARN")
+	flags.StringVar(&p.IDPURL, "idp-url", p.IDPURL, "HTTPS sign-in URL for the IdP's Tencent Cloud SAML app")
+	flags.StringVar(&p.RoleARN, "role-arn", p.RoleARN, "Tencent Cloud CAM role ARN (optional with an IdP URL)")
+	flags.StringVar(&p.PrincipalARN, "principal-arn", p.PrincipalARN, "Tencent Cloud CAM SAML provider ARN (optional with an IdP URL)")
 	flags.StringVar(&p.Region, "region", p.Region, "Tencent Cloud STS region")
 	flags.StringVar(&p.SessionName, "session-name", p.SessionName, "STS role session name")
 	flags.IntVar(&p.Duration, "duration", p.Duration, "Requested lifetime in seconds (0 uses the STS default, max 43200)")
@@ -45,6 +47,8 @@ func (p *profileSettings) bindFlags(flags *flag.FlagSet) {
 func (p *profileSettings) applyFlags(flags *flag.FlagSet, values profileSettings) {
 	flags.Visit(func(f *flag.Flag) {
 		switch f.Name {
+		case "idp-url":
+			p.IDPURL = values.IDPURL
 		case "role-arn":
 			p.RoleARN = values.RoleARN
 		case "principal-arn":
@@ -60,8 +64,19 @@ func (p *profileSettings) applyFlags(flags *flag.FlagSet, values profileSettings
 }
 
 func (p profileSettings) validate() error {
+	if p.IDPURL != "" {
+		if err := validateIDPURL(p.IDPURL); err != nil {
+			return err
+		}
+	} else {
+		if strings.TrimSpace(p.RoleARN) == "" {
+			return errors.New("--role-arn must not be empty without an IdP URL")
+		}
+		if strings.TrimSpace(p.PrincipalARN) == "" {
+			return errors.New("--principal-arn must not be empty without an IdP URL")
+		}
+	}
 	for _, required := range []struct{ name, value string }{
-		{"role-arn", p.RoleARN}, {"principal-arn", p.PrincipalARN},
 		{"region", p.Region}, {"session-name", p.SessionName},
 	} {
 		if strings.TrimSpace(required.value) == "" {
@@ -182,7 +197,8 @@ func promptProfile(input io.Reader, output io.Writer, p *profileSettings) error 
 		label string
 		value *string
 	}{
-		{"CAM role ARN", &p.RoleARN}, {"CAM SAML provider ARN", &p.PrincipalARN},
+		{"IdP app URL (optional for file/stdin sign-in)", &p.IDPURL},
+		{"CAM role ARN (optional with an IdP URL)", &p.RoleARN}, {"CAM SAML provider ARN (optional with an IdP URL)", &p.PrincipalARN},
 		{"STS region", &p.Region}, {"Session name", &p.SessionName},
 	} {
 		value, err := prompt(field.label, *field.value)

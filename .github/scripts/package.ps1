@@ -16,7 +16,9 @@ if (-not (Test-Path -LiteralPath (Join-Path $goRoot 'LICENSE') -PathType Leaf)) 
 }
 
 $packageDirs = go list -deps -f '{{if .Standard}}{{.Dir}}{{end}}' .
-if ($LASTEXITCODE -ne 0) { throw 'Could not list Go dependencies' }
+if ($LASTEXITCODE -ne 0) { throw 'Could not list Go standard library dependencies' }
+$moduleDirs = go list -deps -f '{{if and .Module (not .Module.Main)}}{{.Module.Path}}|{{.Module.Dir}}{{end}}' .
+if ($LASTEXITCODE -ne 0) { throw 'Could not list third-party Go dependencies' }
 
 New-Item -ItemType Directory -Path $OutputDirectory | Out-Null
 $executable = Join-Path $OutputDirectory $Binary
@@ -48,4 +50,19 @@ foreach ($path in @($goRoot) + $packageDirs) {
 }
 if (-not (Test-Path -LiteralPath (Join-Path $toolchainNotices 'LICENSE') -PathType Leaf)) {
     throw 'The Go toolchain license was not staged'
+}
+
+foreach ($entry in ($moduleDirs | Where-Object { $_ } | Sort-Object -Unique)) {
+    $module, $dir = $entry -split '\|', 2
+    $notices = @(Get-ChildItem -LiteralPath $dir -File | Where-Object {
+        $_.Name -match '^(LICENSE|COPYING|NOTICE|PATENTS)([._-]|$)'
+    })
+    if (-not ($notices | Where-Object Name -Match '^(LICENSE|COPYING)([._-]|$)')) {
+        throw "No license found for $module"
+    }
+    $dest = Join-Path $OutputDirectory "third-party/modules/$module"
+    New-Item -ItemType Directory -Path $dest -Force | Out-Null
+    foreach ($notice in $notices) {
+        Copy-Item -LiteralPath $notice.FullName -Destination $dest
+    }
 }

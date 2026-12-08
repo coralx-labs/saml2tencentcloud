@@ -41,6 +41,10 @@ func commandFlags(name string) *flag.FlagSet {
 }
 
 func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer, exchange exchangeFunc, store profileStore) int {
+	return runWithBrowser(ctx, args, stdin, stdout, stderr, exchange, store, fetchBrowserSAML)
+}
+
+func runWithBrowser(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer, exchange exchangeFunc, store profileStore, browser browserLoginFunc) int {
 	fail := func(code int, err error) int {
 		fmt.Fprintln(stderr, "saml2tencentcloud:", err)
 		return code
@@ -69,7 +73,7 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 	overrides.bindFlags(flags)
 	name := flags.String("profile", defaultProfileName, "Named profile to load")
 	noProfile := flags.Bool("no-profile", false, "Ignore saved profiles and use explicit flags")
-	assertionFile := flags.String("saml-file", "-", "SAML response or assertion file (raw XML or base64); '-' reads stdin")
+	assertionFile := flags.String("saml-file", "-", "Use a SAML file instead of browser sign-in; '-' reads stdin")
 
 	options := args[1:]
 	var command []string
@@ -92,8 +96,15 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 	if args[0] == "exec" && (len(command) == 0 || command[0] == "") {
 		return fail(2, errors.New("exec requires -- followed by a command"))
 	}
-	explicitProfile := false
-	flags.Visit(func(f *flag.Flag) { explicitProfile = explicitProfile || f.Name == "profile" })
+	var explicitProfile, explicitSAML bool
+	flags.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "profile":
+			explicitProfile = true
+		case "saml-file":
+			explicitSAML = true
+		}
+	})
 	if *noProfile && explicitProfile {
 		return fail(2, errors.New("--no-profile cannot be combined with --profile"))
 	}
@@ -127,12 +138,34 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 			return fail(1, fmt.Errorf("find child command: %w", child.Err))
 		}
 	}
-	assertion, err := readAssertion(*assertionFile, stdin)
+	inBrowser := settings.IDPURL != "" && !explicitSAML
+	var assertion string
+	var err error
+	if inBrowser {
+		assertion, err = browser(ctx, settings.IDPURL, stderr)
+	} else {
+		assertion, err = readAssertion(*assertionFile, stdin)
+	}
 	if err != nil {
 		return fail(1, err)
 	}
+	role := camRole{strings.TrimSpace(settings.RoleARN), strings.TrimSpace(settings.PrincipalARN)}
+	if inBrowser || role.roleARN == "" || role.principalARN == "" {
+		roles, err := discoverCAMRoles(assertion)
+		if err != nil {
+			return fail(1, err)
+		}
+		var input io.Reader
+		if inBrowser || *assertionFile != "-" {
+			input = rolePromptInput(stdin)
+		}
+		role, err = selectCAMRole(roles, role.roleARN, role.principalARN, input, stderr)
+		if err != nil {
+			return fail(1, err)
+		}
+	}
 	creds, err := exchange(ctx, settings.Region, assumeRoleRequest{
-		Assertion: assertion, RoleARN: settings.RoleARN, PrincipalARN: settings.PrincipalARN,
+		Assertion: assertion, RoleARN: role.roleARN, PrincipalARN: role.principalARN,
 		SessionName: settings.SessionName, Duration: settings.Duration,
 	})
 	if err != nil {
@@ -155,6 +188,15 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 		return fail(1, fmt.Errorf("run child command: %w", err))
 	}
 	return 0
+}
+
+func rolePromptInput(stdin io.Reader) io.Reader {
+	if file, ok := stdin.(*os.File); ok {
+		if info, err := file.Stat(); err != nil || info.Mode()&os.ModeCharDevice == 0 {
+			return nil
+		}
+	}
+	return stdin
 }
 
 func credentialEnv(parent []string, creds credentials) []string {
