@@ -6,7 +6,9 @@ This is an independent project and is not affiliated with or endorsed by Tencent
 
 ## Install
 
-For a prebuilt executable, open **Actions → Build CLI** on GitHub, select a successful run, and download `saml2tencentcloud-windows-amd64` or `saml2tencentcloud-linux-amd64` under **Artifacts**. Extract the archive and run the executable. On Linux, restore execute permission with `chmod +x saml2tencentcloud` after extracting. Artifacts expire after 7 days.
+Download the Windows x64 or Linux x64 ZIP from [GitHub Releases](https://github.com/coralx-labs/saml2tencentcloud/releases). Extract the archive and run the executable. On Linux, restore execute permission with `chmod +x saml2tencentcloud` after extracting.
+
+For a development build, open **Actions → Build CLI**, select a successful run, and download the Windows or Linux ZIP under **Artifacts**. CI artifacts expire after 7 days.
 
 To build from source, run this from the repository root using Go 1.23 or later:
 
@@ -56,6 +58,17 @@ Use `--session-name` to override the session label and `--duration` to request a
 saml2tencentcloud login --help
 go test ./...
 ```
+
+## Cut a release
+
+After pushing the release commit to `main`, tag that commit with the next version and push the tag. For example:
+
+```powershell
+git tag -a v0.1.1 -m "Release v0.1.1"
+git push origin v0.1.1
+```
+
+Once both builds pass, CI attaches the Windows and Linux ZIPs to a **draft** under [GitHub Releases](https://github.com/coralx-labs/saml2tencentcloud/releases). Review the generated notes and both ZIPs, choose whether to mark it as a pre-release, then publish manually. A rerun can replace the ZIPs on a draft but skips already published releases.
 
 ## License and security
 

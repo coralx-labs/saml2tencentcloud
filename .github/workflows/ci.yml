@@ -48,4 +48,51 @@ jobs:
           name: saml2tencentcloud-${{ matrix.platform }}-amd64
           path: ${{ runner.temp }}/saml2tencentcloud-package/
           if-no-files-found: error
+          overwrite: true
           retention-days: 7
+
+  draft-release:
+    name: Attach ZIPs to a draft release
+    needs: build
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Download CI ZIPs without extracting them
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: saml2tencentcloud-*-amd64
+          path: ${{ runner.temp }}/release-downloads
+          skip-decompress: true
+      - name: Create or update draft release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          $releases = gh api --paginate "repos/$env:GH_REPO/releases?per_page=100" --jq '.[] | [.tag_name, .draft] | @tsv'
+          if ($LASTEXITCODE -ne 0) { throw 'Could not check existing releases' }
+          if ($releases -ccontains "$tag`tfalse") {
+              Write-Output "Release $tag is already published; leaving it unchanged."
+              exit 0
+          }
+
+          $downloads = Join-Path $env:RUNNER_TEMP 'release-downloads'
+          $assets = foreach ($platform in 'windows', 'linux') {
+              $name = "saml2tencentcloud-${platform}-amd64"
+              $archive = @(Get-ChildItem -LiteralPath (Join-Path $downloads $name) -File)
+              if ($archive.Count -ne 1) { throw "Expected one archive for $platform" }
+              $destination = Join-Path $downloads "$name.zip"
+              Move-Item -LiteralPath $archive[0].FullName -Destination $destination
+              $destination
+          }
+
+          if ($releases -ccontains "$tag`ttrue") {
+              gh release upload $tag @assets --clobber
+          } else {
+              gh release create $tag @assets --draft --verify-tag --title "saml2tencentcloud $tag" --generate-notes
+          }
+          if ($LASTEXITCODE -ne 0) { throw "Could not attach the archives to release $tag" }
