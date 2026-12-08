@@ -1,0 +1,127 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+)
+
+const sampleSAML = `<samlp:Response xmlns:samlp="urn:oasis:names:tc:SAML:2.0:protocol"></samlp:Response>`
+
+func TestLoginExchangesFileWithSTS(t *testing.T) {
+	samlFile := filepath.Join(t.TempDir(), "response.xml")
+	raw := sampleSAML + "\r\n"
+	if err := os.WriteFile(samlFile, []byte(raw), 0600); err != nil {
+		t.Fatal(err)
+	}
+	expires := time.Now().Add(time.Hour).Unix()
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/" {
+			t.Errorf("unexpected request: %s %s", r.Method, r.URL)
+		}
+		for header, expected := range map[string]string{
+			"Authorization": "SKIP", "Content-Type": "application/json", "X-TC-Action": "AssumeRoleWithSAML",
+			"X-TC-Version": "2018-08-13", "X-TC-Region": "ap-guangzhou", "X-TC-Token": "",
+		} {
+			if got := r.Header.Get(header); got != expected {
+				t.Errorf("%s = %q, want %q", header, got, expected)
+			}
+		}
+		if stamp, err := strconv.ParseInt(r.Header.Get("X-TC-Timestamp"), 10, 64); err != nil || stamp <= 0 {
+			t.Error("missing or malformed request timestamp")
+		}
+		var request map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+			t.Error(err)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		for key, expected := range map[string]any{
+			"SAMLAssertion": base64.StdEncoding.EncodeToString([]byte(raw)), "RoleArn": "role", "PrincipalArn": "provider",
+			"RoleSessionName": "test-session", "DurationSeconds": float64(1800),
+		} {
+			if request[key] != expected {
+				t.Errorf("%s = %v, want %v", key, request[key], expected)
+			}
+		}
+		fmt.Fprintf(w, `{"Response":{"Credentials":{"TmpSecretId":"test-id","TmpSecretKey":"test-key","Token":"test-token"},"ExpiredTime":%d}}`, expires)
+	}))
+	defer server.Close()
+	client := newSTSClient(server.URL)
+	client.http.Transport = server.Client().Transport
+	var out, stderr bytes.Buffer
+	args := []string{"login", "--role-arn", "role", "--principal-arn", "provider", "--region", "ap-guangzhou",
+		"--session-name", "test-session", "--duration", "1800", "--saml-file", samlFile}
+	if code := run(context.Background(), args, strings.NewReader(""), &out, &stderr, client.assumeRole); code != 0 || stderr.Len() != 0 {
+		t.Fatalf("exit %d, stderr %q", code, stderr.String())
+	}
+	var got credentials
+	want := credentials{"test-id", "test-key", "test-token", time.Unix(expires, 0).UTC(), expires}
+	if err := json.Unmarshal(out.Bytes(), &got); err != nil || got != want {
+		t.Fatalf("unexpected credential JSON: %s (%v)", &out, err)
+	}
+}
+
+func TestExecSetsChildCredentialsAndReturnsChildStatus(t *testing.T) {
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("SAML2TENCENTCLOUD_TEST_CHILD", "1")
+	t.Setenv("TENCENTCLOUD_SECRET_ID", "old-id")
+	t.Setenv("TENCENTCLOUD_ROLE_ARN", "old-role")
+	var out, stderr bytes.Buffer
+	args := []string{"exec", "--role-arn", "role", "--principal-arn", "provider", "--region", "ap-guangzhou",
+		"--", executable, "-test.run=^TestCredentialChild$"}
+	encoded := base64.RawStdEncoding.EncodeToString([]byte(sampleSAML))
+	code := run(context.Background(), args, strings.NewReader(encoded+"\r\n"), &out, &stderr,
+		func(_ context.Context, _ string, request assumeRoleRequest) (credentials, error) {
+			if request.Assertion != base64.StdEncoding.EncodeToString([]byte(sampleSAML)) {
+				t.Fatal("base64 stdin did not preserve the XML")
+			}
+			return credentials{SecretID: "test-id", SecretKey: "test-key", Token: "test-token"}, nil
+		})
+	if code != 17 || out.String() != "child ok" || stderr.Len() != 0 {
+		t.Fatalf("exit %d, stdout %q, stderr %q", code, out.String(), stderr.String())
+	}
+	if os.Getenv("TENCENTCLOUD_SECRET_ID") != "old-id" {
+		t.Fatal("parent credential changed")
+	}
+}
+
+func TestCredentialChild(t *testing.T) {
+	if os.Getenv("SAML2TENCENTCLOUD_TEST_CHILD") != "1" {
+		return
+	}
+	if os.Getenv("TENCENTCLOUD_SECRET_ID") != "test-id" || os.Getenv("TENCENTCLOUD_SECRET_KEY") != "test-key" ||
+		os.Getenv("TENCENTCLOUD_TOKEN") != "test-token" || os.Getenv("TENCENTCLOUD_ROLE_ARN") != "" {
+		t.Fatal("unexpected child credential environment")
+	}
+	fmt.Print("child ok")
+	os.Exit(17)
+}
+
+func TestLoginRejectsInvalidAssertionBeforeExchange(t *testing.T) {
+	for _, saml := range []string{"<html>not an assertion</html>", strings.Repeat("a", maxAssertionSize+1)} {
+		var out, stderr bytes.Buffer
+		args := []string{"login", "--role-arn", "role", "--principal-arn", "provider", "--region", "ap-guangzhou"}
+		code := run(context.Background(), args, strings.NewReader(saml), &out, &stderr,
+			func(context.Context, string, assumeRoleRequest) (credentials, error) {
+				t.Fatal("invalid assertion reached STS")
+				return credentials{}, nil
+			})
+		if code != 1 || out.Len() != 0 || stderr.Len() == 0 {
+			t.Fatalf("exit %d, stdout %q, stderr %q", code, out.String(), stderr.String())
+		}
+	}
+}

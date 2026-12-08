@@ -1,0 +1,51 @@
+name: Build CLI
+
+on: [push, pull_request, workflow_dispatch]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: ${{ matrix.platform }} x64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 10
+    env:
+      CGO_ENABLED: '0'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux
+            runner: ubuntu-24.04
+            binary: saml2tencentcloud
+          - platform: windows
+            runner: windows-2025
+            binary: saml2tencentcloud.exe
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version: stable
+          architecture: x64
+          cache: false
+      - name: Test
+        run: go test ./...
+      - name: Build and package executable
+        shell: pwsh
+        env:
+          ARTIFACT_BINARY: ${{ matrix.binary }}
+        run: ./.github/scripts/package.ps1 -OutputDirectory (Join-Path $env:RUNNER_TEMP 'saml2tencentcloud-package') -Binary $env:ARTIFACT_BINARY
+      - name: Upload package
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: saml2tencentcloud-${{ matrix.platform }}-amd64
+          path: ${{ runner.temp }}/saml2tencentcloud-package/
+          if-no-files-found: error
+          retention-days: 7
