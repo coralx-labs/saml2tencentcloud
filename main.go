@@ -14,24 +14,33 @@ import (
 )
 
 const usage = `Usage:
+  saml2tencentcloud configure [flags]
   saml2tencentcloud login [flags]
   saml2tencentcloud exec [flags] -- command [args...]
 
+configure saves named profiles containing non-secret Tencent Cloud settings.
 login writes temporary credentials as JSON to stdout.
 exec passes temporary credentials to a child process without writing them to disk.
-Use 'saml2tencentcloud login --help' to see the flags for both commands.`
+Use 'saml2tencentcloud <command> --help' to see available flags.`
 
 func main() {
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt)
 	client := newSTSClient(stsEndpoint)
-	code := run(ctx, os.Args[1:], os.Stdin, os.Stdout, os.Stderr, client.assumeRole)
+	code := run(ctx, os.Args[1:], os.Stdin, os.Stdout, os.Stderr, client.assumeRole, userProfiles())
 	cancel()
 	os.Exit(code)
 }
 
 type exchangeFunc func(context.Context, string, assumeRoleRequest) (credentials, error)
 
-func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer, exchange exchangeFunc) int {
+func commandFlags(name string) *flag.FlagSet {
+	flags := flag.NewFlagSet(name, flag.ContinueOnError)
+	flags.SetOutput(io.Discard)
+	flags.Usage = func() {}
+	return flags
+}
+
+func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer, exchange exchangeFunc, store profileStore) int {
 	fail := func(code int, err error) int {
 		fmt.Fprintln(stderr, "saml2tencentcloud:", err)
 		return code
@@ -44,20 +53,22 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 	case "help", "-h", "--help":
 		fmt.Fprintln(stdout, usage)
 		return 0
+	case "configure":
+		code, err := runConfigure(args[1:], stdin, stdout, stderr, store)
+		if err != nil {
+			return fail(code, err)
+		}
+		return code
 	case "login", "exec":
 	default:
-		return fail(2, errors.New("expected login or exec; see --help"))
+		return fail(2, errors.New("expected configure, login, or exec; see --help"))
 	}
 
-	flags := flag.NewFlagSet(args[0], flag.ContinueOnError)
-	flags.SetOutput(io.Discard)
-	flags.Usage = func() {}
-	var input assumeRoleRequest
-	flags.StringVar(&input.RoleARN, "role-arn", "", "Tencent Cloud CAM role ARN (required)")
-	flags.StringVar(&input.PrincipalARN, "principal-arn", "", "Tencent Cloud CAM SAML provider ARN (required)")
-	flags.StringVar(&input.SessionName, "session-name", "saml2tencentcloud", "STS role session name")
-	flags.IntVar(&input.Duration, "duration", 0, "Requested lifetime in seconds (0 uses the STS default, max 43200)")
-	region := flags.String("region", "", "Tencent Cloud STS region (required)")
+	flags := commandFlags(args[0])
+	overrides := defaultSettings()
+	overrides.bindFlags(flags)
+	name := flags.String("profile", defaultProfileName, "Named profile to load")
+	noProfile := flags.Bool("no-profile", false, "Ignore saved profiles and use explicit flags")
 	assertionFile := flags.String("saml-file", "-", "SAML response or assertion file (raw XML or base64); '-' reads stdin")
 
 	options := args[1:]
@@ -81,16 +92,32 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 	if args[0] == "exec" && (len(command) == 0 || command[0] == "") {
 		return fail(2, errors.New("exec requires -- followed by a command"))
 	}
-	for _, required := range []struct{ name, value string }{
-		{"role-arn", input.RoleARN}, {"principal-arn", input.PrincipalARN},
-		{"region", *region}, {"session-name", input.SessionName}, {"saml-file", *assertionFile},
-	} {
-		if strings.TrimSpace(required.value) == "" {
-			return fail(2, fmt.Errorf("--%s must not be empty", required.name))
+	explicitProfile := false
+	flags.Visit(func(f *flag.Flag) { explicitProfile = explicitProfile || f.Name == "profile" })
+	if *noProfile && explicitProfile {
+		return fail(2, errors.New("--no-profile cannot be combined with --profile"))
+	}
+	settings := defaultSettings()
+	if !*noProfile && (store.dir != "" || explicitProfile) {
+		if err := validateProfileName(*name); err != nil {
+			return fail(2, err)
+		}
+		var found bool
+		var err error
+		settings, found, err = store.load(*name)
+		if err != nil {
+			return fail(1, err)
+		}
+		if explicitProfile && !found {
+			return fail(1, fmt.Errorf("profile %q not found; run saml2tencentcloud configure --profile %s", *name, *name))
 		}
 	}
-	if input.Duration < 0 || input.Duration > 43200 {
-		return fail(2, errors.New("--duration must be between 0 and 43200 seconds"))
+	settings.applyFlags(flags, overrides)
+	if err := settings.validate(); err != nil {
+		return fail(2, err)
+	}
+	if strings.TrimSpace(*assertionFile) == "" {
+		return fail(2, errors.New("--saml-file must not be empty"))
 	}
 
 	var child *exec.Cmd
@@ -100,12 +127,14 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 			return fail(1, fmt.Errorf("find child command: %w", child.Err))
 		}
 	}
-	var err error
-	input.Assertion, err = readAssertion(*assertionFile, stdin)
+	assertion, err := readAssertion(*assertionFile, stdin)
 	if err != nil {
 		return fail(1, err)
 	}
-	creds, err := exchange(ctx, *region, input)
+	creds, err := exchange(ctx, settings.Region, assumeRoleRequest{
+		Assertion: assertion, RoleARN: settings.RoleARN, PrincipalARN: settings.PrincipalARN,
+		SessionName: settings.SessionName, Duration: settings.Duration,
+	})
 	if err != nil {
 		return fail(1, err)
 	}

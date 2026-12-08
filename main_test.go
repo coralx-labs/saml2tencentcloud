@@ -62,7 +62,7 @@ func TestLoginExchangesFileWithSTS(t *testing.T) {
 	var out, stderr bytes.Buffer
 	args := []string{"login", "--role-arn", "role", "--principal-arn", "provider", "--region", "ap-guangzhou",
 		"--session-name", "test-session", "--duration", "1800", "--saml-file", samlFile}
-	if code := run(context.Background(), args, strings.NewReader(""), &out, &stderr, client.assumeRole); code != 0 || stderr.Len() != 0 {
+	if code := run(context.Background(), args, strings.NewReader(""), &out, &stderr, client.assumeRole, profileStore{dir: t.TempDir()}); code != 0 || stderr.Len() != 0 {
 		t.Fatalf("exit %d, stderr %q", code, stderr.String())
 	}
 	var got credentials
@@ -80,17 +80,23 @@ func TestExecSetsChildCredentialsAndReturnsChildStatus(t *testing.T) {
 	t.Setenv("SAML2TENCENTCLOUD_TEST_CHILD", "1")
 	t.Setenv("TENCENTCLOUD_SECRET_ID", "old-id")
 	t.Setenv("TENCENTCLOUD_ROLE_ARN", "old-role")
+	store := profileStore{dir: t.TempDir()}
+	if err := store.save("work", profileSettings{RoleARN: "role", PrincipalARN: "provider", Region: "ap-guangzhou", SessionName: "exec-session"}); err != nil {
+		t.Fatal(err)
+	}
 	var out, stderr bytes.Buffer
-	args := []string{"exec", "--role-arn", "role", "--principal-arn", "provider", "--region", "ap-guangzhou",
-		"--", executable, "-test.run=^TestCredentialChild$"}
+	args := []string{"exec", "--profile", "work", "--", executable, "-test.run=^TestCredentialChild$"}
 	encoded := base64.RawStdEncoding.EncodeToString([]byte(sampleSAML))
 	code := run(context.Background(), args, strings.NewReader(encoded+"\r\n"), &out, &stderr,
-		func(_ context.Context, _ string, request assumeRoleRequest) (credentials, error) {
+		func(_ context.Context, region string, request assumeRoleRequest) (credentials, error) {
 			if request.Assertion != base64.StdEncoding.EncodeToString([]byte(sampleSAML)) {
 				t.Fatal("base64 stdin did not preserve the XML")
 			}
+			if request.RoleARN != "role" || request.PrincipalARN != "provider" || request.SessionName != "exec-session" || region != "ap-guangzhou" {
+				t.Fatal("exec did not apply the selected profile")
+			}
 			return credentials{SecretID: "test-id", SecretKey: "test-key", Token: "test-token"}, nil
-		})
+		}, store)
 	if code != 17 || out.String() != "child ok" || stderr.Len() != 0 {
 		t.Fatalf("exit %d, stdout %q, stderr %q", code, out.String(), stderr.String())
 	}
@@ -112,6 +118,7 @@ func TestCredentialChild(t *testing.T) {
 }
 
 func TestLoginRejectsInvalidAssertionBeforeExchange(t *testing.T) {
+	store := profileStore{dir: t.TempDir()}
 	for _, saml := range []string{"<html>not an assertion</html>", strings.Repeat("a", maxAssertionSize+1)} {
 		var out, stderr bytes.Buffer
 		args := []string{"login", "--role-arn", "role", "--principal-arn", "provider", "--region", "ap-guangzhou"}
@@ -119,7 +126,7 @@ func TestLoginRejectsInvalidAssertionBeforeExchange(t *testing.T) {
 			func(context.Context, string, assumeRoleRequest) (credentials, error) {
 				t.Fatal("invalid assertion reached STS")
 				return credentials{}, nil
-			})
+			}, store)
 		if code != 1 || out.Len() != 0 || stderr.Len() == 0 {
 			t.Fatalf("exit %d, stdout %q, stderr %q", code, out.String(), stderr.String())
 		}
