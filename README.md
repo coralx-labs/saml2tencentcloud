@@ -18,6 +18,14 @@ go install .
 
 Ensure the Go binary directory (`go env GOBIN`, or `bin` under `go env GOPATH` if `GOBIN` is unset) is on `PATH`.
 
+Check the installed CLI version:
+
+```powershell
+saml2tencentcloud version
+```
+
+`--version` also works. Tagged CI builds report the release tag; local builds without version metadata report `dev`.
+
 ## Prerequisites
 
 Ask your CAM administrator for the HTTPS URL of your organization's **Tencent Cloud SAML app**, an STS region, and access to the CAM roles you need. Use the app that your organization approves for this workflow. If you use file/stdin instead of browser sign-in, also ask for the role ARN and the ARN of its trusted SAML provider. [Tencent Cloud STS](https://cloud.tencent.com/document/api/1312/48196) validates the assertion and role trust.
@@ -48,6 +56,8 @@ Profile names use lowercase ASCII letters, digits, hyphens, or underscores and m
 ## Browser sign-in and role selection
 
 On Windows or Linux, install Microsoft Edge, Google Chrome, or Chromium and use the CLI from a graphical session. The CLI starts an isolated temporary browser profile; no browser driver download or IdP-specific plugin is needed. Complete sign-in and MFA in the browser. The CLI reads the standard SAML form handoff to Tencent Cloud's China or international sign-in endpoint in the sign-in tab and keeps the response in memory for the STS exchange.
+
+If browser startup fails, the CLI names the browser it selected and reports a reason without printing raw browser logs. Check whether that browser opens normally and whether your organization permits local browser automation. If it is unavailable or disallowed, use the file/stdin fallback.
 
 If the IdP returns one CAM role, the CLI selects it. If several roles match, choose by number in the terminal, or pass `--role-arn` and, if needed, `--principal-arn` to select without a role prompt. The browser sign-in itself is still interactive. If the IdP's browser flow is unsupported or your organization requires a managed browser profile, use its approved file/stdin workflow instead.
 

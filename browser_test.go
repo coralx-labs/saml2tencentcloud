@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"errors"
 	"io"
 	"net/http"
 	"net/url"
+	"os"
 	"strings"
 	"testing"
 
@@ -119,6 +121,24 @@ func TestBrowserSAMLFormIsScopedAndUnchanged(t *testing.T) {
 	}
 	if _, err := assertionFromForm(form + "&SAMLResponse=duplicate"); err == nil {
 		t.Error("accepted duplicate SAMLResponse fields")
+	}
+}
+
+func TestBrowserStartupReasonDoesNotExposeRawDetails(t *testing.T) {
+	const sensitive = "https://idp.example.invalid/private?token=synthetic-secret"
+	for _, tc := range []struct {
+		err  error
+		want string
+	}{
+		{errors.New("chrome failed to start:\n" + sensitive), "browser exited"},
+		{errors.New("websocket url timeout reached"), "timed out"},
+		{&os.PathError{Op: "mkdir", Path: sensitive, Err: os.ErrPermission}, "denied access"},
+		{&os.PathError{Op: "mkdir", Path: sensitive, Err: os.ErrNotExist}, "temporary browser profile"},
+		{errors.New(sensitive), "could not launch or initialize"},
+	} {
+		if got := browserStartupReason(tc.err); !strings.Contains(got, tc.want) || strings.Contains(got, sensitive) {
+			t.Errorf("unexpected startup message: %q, want %q without raw detail", got, tc.want)
+		}
 	}
 }
 

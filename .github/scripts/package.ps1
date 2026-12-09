@@ -1,6 +1,7 @@
 param(
     [Parameter(Mandatory)] [string] $OutputDirectory,
-    [Parameter(Mandatory)] [ValidateSet('saml2tencentcloud', 'saml2tencentcloud.exe')] [string] $Binary
+    [Parameter(Mandatory)] [ValidateSet('saml2tencentcloud', 'saml2tencentcloud.exe')] [string] $Binary,
+    [ValidatePattern('^v[0-9][A-Za-z0-9.+-]*$')] [string] $Version
 )
 
 $ErrorActionPreference = 'Stop'
@@ -22,7 +23,11 @@ if ($LASTEXITCODE -ne 0) { throw 'Could not list third-party Go dependencies' }
 
 New-Item -ItemType Directory -Path $OutputDirectory | Out-Null
 $executable = Join-Path $OutputDirectory $Binary
-go build -trimpath -o $executable .
+$buildArgs = @('build', '-trimpath', '-o', $executable)
+if ($Version) {
+    $buildArgs += @('-ldflags', "-X main.version=$Version")
+}
+go @buildArgs .
 if ($LASTEXITCODE -ne 0) { throw 'Could not build the CLI' }
 Copy-Item -LiteralPath 'LICENSE' -Destination $OutputDirectory
 

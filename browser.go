@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -136,7 +137,36 @@ func fetchBrowserSAML(parent context.Context, idpURL string, status io.Writer) (
 	if err != nil {
 		return "", err
 	}
-	return captureBrowserSAML(parent, idpURL, status, chromedp.ExecPath(path))
+	assertion, err := captureBrowserSAML(parent, idpURL, status, chromedp.ExecPath(path))
+	if err != nil {
+		return "", fmt.Errorf("%s: %w", filepath.Base(path), err)
+	}
+	return assertion, nil
+}
+
+func browserStartupReason(err error) string {
+	var pathErr *os.PathError
+	var netErr *net.OpError
+	detail := err.Error()
+	// The browser driver's startup errors can contain raw browser output. Only return fixed messages.
+	switch {
+	case errors.Is(err, context.Canceled):
+		return "browser startup was canceled"
+	case errors.Is(err, context.DeadlineExceeded), detail == "websocket url timeout reached":
+		return "timed out waiting for the browser's local debugging endpoint; check browser policy and whether the browser opens normally"
+	case errors.Is(err, os.ErrPermission):
+		return "the operating system denied access to the browser or temporary profile"
+	case errors.Is(err, exec.ErrNotFound), errors.Is(err, os.ErrNotExist) && errors.As(err, &pathErr) && pathErr.Op == "fork/exec":
+		return "the browser executable could not be found or has moved"
+	case errors.As(err, &pathErr) && pathErr.Op == "mkdir":
+		return "could not create a temporary browser profile; check access to the temporary directory"
+	case errors.As(err, &netErr):
+		return "could not connect to the browser's local debugging endpoint"
+	case strings.HasPrefix(detail, "chrome failed to start:\n"):
+		return "the browser exited before its local debugging endpoint became available; check whether it opens normally and allows automation"
+	default:
+		return "could not launch or initialize the browser's local debugging session"
+	}
 }
 
 func captureBrowserSAML(parent context.Context, idpURL string, status io.Writer, options ...chromedp.ExecAllocatorOption) (string, error) {
@@ -167,8 +197,11 @@ func captureBrowserSAML(parent context.Context, idpURL string, status io.Writer,
 			&fetch.RequestPattern{URLPattern: endpoint, RequestStage: fetch.RequestStageRequest},
 			&fetch.RequestPattern{URLPattern: endpoint + `\?*`, RequestStage: fetch.RequestStageRequest})
 	}
+	if err := chromedp.Run(tab); err != nil {
+		return "", fmt.Errorf("could not start browser sign-in: %s; use --saml-file if unavailable", browserStartupReason(err))
+	}
 	if err := chromedp.Run(tab, network.Enable().WithMaxPostDataSize(maxSAMLFormSize), fetch.Enable().WithPatterns(patterns)); err != nil {
-		return "", errors.New("could not start browser sign-in; use an installed Chromium browser with a graphical session or use --saml-file")
+		return "", errors.New("browser started, but could not enable SAML form handling through DevTools; check browser policy or use --saml-file")
 	}
 	fmt.Fprintln(status, "Complete sign-in and MFA in the browser window.")
 	navigation := make(chan error, 1)

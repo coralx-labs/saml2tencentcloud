@@ -18,6 +18,16 @@ import (
 
 const sampleSAML = `<samlp:Response xmlns:samlp="urn:oasis:names:tc:SAML:2.0:protocol"></samlp:Response>`
 
+func TestVersionCommand(t *testing.T) {
+	for _, arg := range []string{"version", "--version"} {
+		var out, stderr bytes.Buffer
+		code := run(context.Background(), []string{arg}, strings.NewReader(""), &out, &stderr, nil, profileStore{})
+		if code != 0 || out.String() != "saml2tencentcloud dev\n" || stderr.Len() != 0 {
+			t.Errorf("%s: exit %d, stdout %q, stderr %q", arg, code, out.String(), stderr.String())
+		}
+	}
+}
+
 func TestLoginExchangesFileWithSTS(t *testing.T) {
 	samlFile := filepath.Join(t.TempDir(), "response.xml")
 	raw := sampleSAML + "\r\n"

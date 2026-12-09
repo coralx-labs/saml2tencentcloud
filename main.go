@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"runtime/debug"
 	"strings"
 )
 
@@ -17,11 +18,25 @@ const usage = `Usage:
   saml2tencentcloud configure [flags]
   saml2tencentcloud login [flags]
   saml2tencentcloud exec [flags] -- command [args...]
+  saml2tencentcloud version
 
 configure saves named profiles containing non-secret Tencent Cloud settings.
 login writes temporary credentials as JSON to stdout.
 exec passes temporary credentials to a child process without writing them to disk.
 Use 'saml2tencentcloud <command> --help' to see available flags.`
+
+// Set by the linker when packaging a tagged release.
+var version string
+
+func cliVersion() string {
+	if version != "" {
+		return version
+	}
+	if info, ok := debug.ReadBuildInfo(); ok && info.Main.Version != "" && info.Main.Version != "(devel)" {
+		return info.Main.Version
+	}
+	return "dev"
+}
 
 func main() {
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt)
@@ -57,6 +72,12 @@ func runWithBrowser(ctx context.Context, args []string, stdin io.Reader, stdout,
 	case "help", "-h", "--help":
 		fmt.Fprintln(stdout, usage)
 		return 0
+	case "version", "--version":
+		if len(args) != 1 {
+			return fail(2, errors.New("usage: saml2tencentcloud version"))
+		}
+		fmt.Fprintln(stdout, "saml2tencentcloud", cliVersion())
+		return 0
 	case "configure":
 		code, err := runConfigure(args[1:], stdin, stdout, stderr, store)
 		if err != nil {
@@ -65,7 +86,7 @@ func runWithBrowser(ctx context.Context, args []string, stdin io.Reader, stdout,
 		return code
 	case "login", "exec":
 	default:
-		return fail(2, errors.New("expected configure, login, or exec; see --help"))
+		return fail(2, errors.New("expected configure, login, exec, or version; see --help"))
 	}
 
 	flags := commandFlags(args[0])
