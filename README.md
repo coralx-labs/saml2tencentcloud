@@ -1,6 +1,12 @@
-# saml2tencentcloud
+# saml2tencentcloud — Tencent Cloud SAML SSO CLI
 
-Exchange a Tencent Cloud SAML 2.0 response for temporary STS credentials without a permanent Tencent Cloud access key. Inspired by [saml2aws](https://github.com/Versent/saml2aws), this CLI supports `configure` for saving named profiles, `login` for retrieving temporary credentials, and `exec` for running a command with those credentials. Use browser sign-in with CAM role selection, or supply a SAML response yourself. Credentials do not refresh automatically.
+Sign in to Tencent Cloud through Microsoft Entra ID or another compatible SAML 2.0 identity provider and get temporary STS credentials for TCCLI and Terraform. The CLI runs on Windows and Linux. In WSL, it opens Windows Edge for sign-in and MFA without requiring a browser inside WSL.
+
+**[Download for Windows or Linux](https://github.com/coralx-labs/saml2tencentcloud/releases)**
+
+腾讯云 SAML 单点登录命令行工具，为 TCCLI 和 Terraform 获取 STS 临时凭证，支持 Windows、Linux 和 WSL。
+
+Inspired by [saml2aws](https://github.com/Versent/saml2aws), the CLI supports `configure` for saving named profiles, `login` for saving temporary credentials, and `exec` for running a command with those credentials. Use browser sign-in with CAM role selection, or supply a SAML response yourself. Credentials do not refresh automatically.
 
 This is an independent project and is not affiliated with or endorsed by Tencent Cloud. It calls Tencent Cloud's public STS API directly without bundling the Tencent Cloud SDK. Use it only with accounts and roles you are authorized to access.
 
@@ -91,7 +97,7 @@ saml2tencentcloud login --profile work --browser-diagnostics
 
 The diagnostic output goes to stderr. It reports the host and path of Tencent Cloud document POSTs in the original tab, when a new tab is being watched, and when that tab submits to a supported SAML endpoint. It does not print query strings, cookies, headers, or form bodies. Matching a supported endpoint does not prove that the POST contained a valid SAML response. Review paths for internal identifiers before sharing any output.
 
-### Microsoft Entra ID
+### Sign in to Tencent Cloud with Microsoft Entra ID
 
 Use the user access URL for your organization's **Tencent Cloud SAML enterprise application** as `--idp-url`, not an Entra administration or federation metadata URL. Ask your administrator to assign your account to the application and configure the Tencent Cloud reply URL and CAM role claim as described in [Tencent Cloud's Entra setup guide](https://cloud.tencent.com/document/product/598/35713).
 
@@ -111,7 +117,7 @@ saml2tencentcloud exec --profile work -- tccli cvm DescribeInstances --region ap
 
 `exec` sets `TENCENTCLOUD_SECRET_ID`, `TENCENTCLOUD_SECRET_KEY`, and `TENCENTCLOUD_TOKEN` in the child process, not in the parent shell. It returns the child's exit code. For `tccli`, omit `--profile` and explicit credential options so it uses the injected environment credentials. Choose a command permitted by your CAM role, and only run commands you trust with those credentials.
 
-## Use saved credentials with TCCLI and Terraform
+## Use Tencent Cloud SAML credentials with TCCLI and Terraform
 
 `login` saves temporary credentials to `~/.tccli/default.credential` (`%USERPROFILE%\.tccli\default.credential` on Windows) and displays the profile, expiry, and credential file path without printing the credentials. It creates a companion `.configure` file if missing and leaves any existing configuration untouched. Rerun login to renew the credentials; they are not refreshed automatically. Keep the credential file private and out of source control.
 
