@@ -174,6 +174,25 @@ func TestBrowserCapturesSAMLInOriginalAndNewTabs(t *testing.T) {
 			}
 		})
 	}
+	if runtime.GOOS == "windows" && !windowsEdge {
+		for _, compat := range []string{"", "RunAsInvoker"} {
+			t.Run("native Edge (compat="+compat+")", func(t *testing.T) {
+				if _, err := findBrowser("edge"); err != nil {
+					t.Skip("Microsoft Edge is not installed")
+				}
+				t.Setenv("__COMPAT_LAYER", compat)
+				ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+				defer cancel()
+				got, err := fetchBrowserSAML(ctx, server.URL+"/submit", "edge", false, io.Discard)
+				if err != nil || got != assertion {
+					t.Fatalf("expected the intact synthetic SAML response, got error %v", err)
+				}
+				if got := os.Getenv("__COMPAT_LAYER"); got != compat {
+					t.Fatal("Edge launch changed the CLI environment")
+				}
+			})
+		}
+	}
 }
 
 func TestBrowserPOSTDiagnosticReportsOnlyTencentDocumentDestinations(t *testing.T) {

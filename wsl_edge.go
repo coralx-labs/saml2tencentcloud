@@ -157,7 +157,7 @@ func waitForEdgeEndpoint(ctx context.Context, stopped <-chan struct{}, file stri
 		}
 		select {
 		case <-stopped:
-			return 0, "", errors.New("Windows Edge launcher exited; check that Edge is installed")
+			return 0, "", errors.New("Windows Edge launcher exited before its local browser connection was available")
 		case <-ctx.Done():
 			return 0, "", errors.New("Windows Edge did not start its local browser connection; check that Edge permits automation")
 		case <-tick.C:

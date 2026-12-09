@@ -179,9 +179,15 @@ func fetchBrowserSAML(parent context.Context, idpURL, selection string, diagnost
 	if err != nil {
 		return "", err
 	}
-	assertion, err := captureBrowserSAML(parent, idpURL, diagnostics, status, chromedp.ExecPath(path))
+	name := filepath.Base(path)
+	var assertion string
+	if runtime.GOOS == "windows" && strings.EqualFold(name, "msedge.exe") {
+		assertion, err = captureNativeEdge(parent, path, idpURL, diagnostics, status)
+	} else {
+		assertion, err = captureBrowserSAML(parent, idpURL, diagnostics, status, chromedp.ExecPath(path))
+	}
 	if err != nil {
-		return "", fmt.Errorf("%s: %w", filepath.Base(path), err)
+		return "", fmt.Errorf("%s: %w", name, err)
 	}
 	return assertion, nil
 }
