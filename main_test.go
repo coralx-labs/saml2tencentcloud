@@ -29,7 +29,10 @@ func TestVersionCommand(t *testing.T) {
 }
 
 func TestLoginExchangesFileWithSTS(t *testing.T) {
-	samlFile := filepath.Join(t.TempDir(), "response.xml")
+	home := t.TempDir()
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("HOME", home)
+	samlFile := filepath.Join(home, "response.xml")
 	raw := sampleSAML + "\r\n"
 	if err := os.WriteFile(samlFile, []byte(raw), 0600); err != nil {
 		t.Fatal(err)
@@ -75,10 +78,26 @@ func TestLoginExchangesFileWithSTS(t *testing.T) {
 	if code := run(context.Background(), args, strings.NewReader(""), &out, &stderr, client.assumeRole, profileStore{dir: t.TempDir()}); code != 0 || stderr.Len() != 0 {
 		t.Fatalf("exit %d, stderr %q", code, stderr.String())
 	}
-	var got credentials
-	want := credentials{"test-id", "test-key", "test-token", time.Unix(expires, 0).UTC(), expires}
-	if err := json.Unmarshal(out.Bytes(), &got); err != nil || got != want {
-		t.Fatalf("unexpected credential JSON: %s (%v)", &out, err)
+	if !strings.Contains(out.String(), `TCCLI profile "default"`) || strings.Contains(out.String(), "test-key") || strings.Contains(out.String(), "test-token") || strings.Contains(out.String(), "test-id") {
+		t.Fatalf("expected a status without credentials, got %q", out.String())
+	}
+	path := filepath.Join(home, ".tccli", "default.credential")
+	if !strings.Contains(out.String(), "Credential file: "+path+"\n") {
+		t.Fatalf("expected the saved credential path, got %q", out.String())
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got map[string]any
+	if err := json.Unmarshal(data, &got); err != nil || got["secretId"] != "test-id" || got["secretKey"] != "test-key" ||
+		got["token"] != "test-token" || got["expiresAt"] != float64(expires) {
+		t.Fatal("credential file does not contain the expected TCCLI fields")
+	}
+	config, err := os.ReadFile(filepath.Join(home, ".tccli", "default.configure"))
+	var settings map[string]map[string]string
+	if err != nil || json.Unmarshal(config, &settings) != nil || settings["_sys_param"]["region"] != "ap-guangzhou" || settings["_sys_param"]["output"] != "json" {
+		t.Fatal("expected a companion TCCLI configuration")
 	}
 }
 

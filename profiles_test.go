@@ -4,10 +4,53 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
+
+func TestListAndShowSavedProfiles(t *testing.T) {
+	store := profileStore{dir: t.TempDir()}
+	settings := defaultSettings()
+	settings.IDPURL = "https://idp.example.invalid/entra-app?token=synthetic-secret#private-fragment"
+	settings.Region = "ap-guangzhou"
+	for _, name := range []string{"work", "default"} {
+		if err := store.save(name, settings); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, tc := range []struct {
+		args []string
+		code int
+		want string
+	}{
+		{[]string{"profiles", "list"}, 0, "default\nwork\n"},
+		{[]string{"profiles", "show"}, 0, `"idpUrl": "https://idp.example.invalid/entra-app"`},
+		{[]string{"profiles", "show", "work"}, 0, `"region": "ap-guangzhou"`},
+		{[]string{"profiles", "show", "missing"}, 1, `profile "missing" not found`},
+		{[]string{"profiles", "show", "../work"}, 2, "profile name must start"},
+	} {
+		var out, stderr bytes.Buffer
+		code := run(context.Background(), tc.args, strings.NewReader(""), &out, &stderr, nil, store)
+		if code != tc.code || !strings.Contains(out.String()+stderr.String(), tc.want) ||
+			strings.Contains(out.String(), "synthetic-secret") || strings.Contains(out.String(), "private-fragment") {
+			t.Fatalf("args %v: exit %d, stdout %q, stderr %q", tc.args, code, &out, &stderr)
+		}
+		if code == 0 && tc.args[1] == "show" {
+			name := "default"
+			if len(tc.args) == 3 {
+				name = tc.args[2]
+			}
+			var view struct{ ConfigPath string }
+			wantPath := filepath.Join(store.dir, "profile-"+name+".json")
+			if err := json.Unmarshal(out.Bytes(), &view); err != nil || view.ConfigPath != wantPath {
+				t.Fatalf("configPath = %q, want %q (JSON error: %v)", view.ConfigPath, wantPath, err)
+			}
+		}
+	}
+}
 
 func TestConfigureInteractiveDefaultProfileForLogin(t *testing.T) {
 	store := profileStore{dir: t.TempDir()}
@@ -22,7 +65,7 @@ func TestConfigureInteractiveDefaultProfileForLogin(t *testing.T) {
 
 	out.Reset()
 	stderr.Reset()
-	args := []string{"login", "--region", "ap-shanghai", "--duration", "0"}
+	args := []string{"login", "--json", "--region", "ap-shanghai", "--duration", "0"}
 	called := false
 	code := run(ctx, args, strings.NewReader(sampleSAML), &out, &stderr,
 		func(_ context.Context, region string, req assumeRoleRequest) (credentials, error) {
@@ -88,7 +131,7 @@ func TestProfileSelectionErrorsAndBypass(t *testing.T) {
 		{[]string{"configure", "--profile", "../outside"}, 2, "profile name must start"},
 		{[]string{"login"}, 1, "single valid JSON"},
 		{[]string{"login", "--profile", "default", "--no-profile"}, 2, "cannot be combined"},
-		{[]string{"login", "--no-profile", "--role-arn", manual, "--principal-arn", "provider", "--region", "ap-guangzhou"}, 0, ""},
+		{[]string{"login", "--json", "--no-profile", "--role-arn", manual, "--principal-arn", "provider", "--region", "ap-guangzhou"}, 0, ""},
 	} {
 		var out, stderr bytes.Buffer
 		called := false

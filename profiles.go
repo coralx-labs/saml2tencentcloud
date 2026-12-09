@@ -8,6 +8,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -172,6 +173,77 @@ func (s profileStore) save(name string, settings profileSettings) error {
 		return closeErr
 	}
 	return os.Rename(file.Name(), path)
+}
+
+func runProfiles(args []string, out io.Writer, store profileStore) (int, error) {
+	const help = "Usage: saml2tencentcloud profiles [list | show [name]]"
+	if len(args) == 1 && (args[0] == "--help" || args[0] == "-h") {
+		fmt.Fprintln(out, help)
+		return 0, nil
+	}
+	if len(args) == 0 || (len(args) == 1 && args[0] == "list") {
+		if store.dir == "" {
+			return 1, errors.New("could not locate the user configuration directory")
+		}
+		entries, err := os.ReadDir(store.dir)
+		if errors.Is(err, os.ErrNotExist) {
+			return 0, nil
+		}
+		if err != nil {
+			return 1, fmt.Errorf("list profiles: %w", err)
+		}
+		for _, entry := range entries {
+			name, prefixed := strings.CutPrefix(entry.Name(), "profile-")
+			name, suffixed := strings.CutSuffix(name, ".json")
+			if prefixed && suffixed && entry.Type().IsRegular() && profileNamePattern.MatchString(name) {
+				fmt.Fprintln(out, name)
+			}
+		}
+		return 0, nil
+	}
+	if args[0] != "show" || len(args) > 2 {
+		return 2, errors.New(help)
+	}
+	name := defaultProfileName
+	if len(args) == 2 {
+		name = args[1]
+	}
+	if err := validateProfileName(name); err != nil {
+		return 2, err
+	}
+	settings, found, err := store.load(name)
+	if err != nil {
+		return 1, err
+	}
+	if !found {
+		return 1, fmt.Errorf("profile %q not found", name)
+	}
+	if settings.IDPURL != "" {
+		u, err := url.Parse(settings.IDPURL)
+		if err != nil || u.Hostname() == "" || u.Scheme != "https" {
+			settings.IDPURL = "[redacted invalid URL]"
+		} else {
+			u.User, u.RawQuery, u.Fragment, u.RawFragment, u.ForceQuery = nil, "", "", "", false
+			settings.IDPURL = u.String()
+		}
+	}
+	path, err := store.path(name)
+	if err != nil {
+		return 1, err
+	}
+	path, err = filepath.Abs(path)
+	if err != nil {
+		return 1, fmt.Errorf("resolve profile file path: %w", err)
+	}
+	encoder := json.NewEncoder(out)
+	encoder.SetIndent("", "  ")
+	if err := encoder.Encode(struct {
+		ConfigPath string `json:"configPath"`
+		profileSettings
+	}{path, settings}); err != nil {
+		return 1, errors.New("could not write profile settings")
+	}
+	return 0, nil
 }
 
 func promptProfile(input io.Reader, output io.Writer, p *profileSettings) error {

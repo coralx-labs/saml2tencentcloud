@@ -19,6 +19,9 @@ import (
 	"github.com/chromedp/cdproto/cdp"
 	"github.com/chromedp/cdproto/fetch"
 	"github.com/chromedp/cdproto/network"
+	"github.com/chromedp/cdproto/page"
+	cdpruntime "github.com/chromedp/cdproto/runtime"
+	"github.com/chromedp/cdproto/target"
 	"github.com/chromedp/chromedp"
 )
 
@@ -30,7 +33,42 @@ const (
 	browserTimeout  = 5 * time.Minute
 )
 
-type browserLoginFunc func(context.Context, string, io.Writer) (string, error)
+type browserLoginFunc func(context.Context, string, string, bool, io.Writer) (string, error)
+
+func browserPOSTDiagnostic(event *network.EventRequestWillBeSent) string {
+	if event.Type != network.ResourceTypeDocument || event.Request == nil || event.Request.Method != http.MethodPost {
+		return ""
+	}
+	u, err := url.Parse(event.Request.URL)
+	if err != nil || u.Scheme != "https" || u.User != nil {
+		return ""
+	}
+	host := strings.ToLower(u.Hostname())
+	if host != "tencentcloud.com" && host != "tencent.com" && !strings.HasSuffix(host, ".tencentcloud.com") && !strings.HasSuffix(host, ".tencent.com") {
+		return ""
+	}
+	path := u.EscapedPath()
+	if path == "" {
+		path = "/"
+	}
+	if len(path) > 256 {
+		path = "/[long path omitted]"
+	}
+	match := "not a supported SAML capture endpoint"
+	if isSAMLPost(event.Request) {
+		match = "matches a supported SAML capture endpoint"
+	}
+	return fmt.Sprintf("Tencent Cloud document POST: %q (%s)", host+path, match)
+}
+
+func validBrowser(name string) bool {
+	switch name {
+	case "auto", "edge", "chrome", "chromium", "windows-edge":
+		return true
+	default:
+		return false
+	}
+}
 
 func validateIDPURL(raw string) error {
 	u, err := url.Parse(raw)
@@ -95,49 +133,53 @@ func browserPostData(ctx context.Context, event *fetch.EventRequestPaused) (stri
 	return "", errors.New("could not read the browser SAML form")
 }
 
-func findBrowser() (string, error) {
-	var names []string
+func findBrowser(selection string) (string, error) {
+	type candidate struct{ kind, path string }
+	var candidates []candidate
 	switch runtime.GOOS {
 	case "windows":
-		names = []string{"msedge.exe", "chrome.exe", "chromium.exe"}
-	case "linux":
-		names = []string{"microsoft-edge", "microsoft-edge-stable", "google-chrome", "google-chrome-stable", "chromium", "chromium-browser"}
-	case "darwin":
-		for _, path := range []string{"/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge", "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", "/Applications/Chromium.app/Contents/MacOS/Chromium"} {
-			if resolved, err := exec.LookPath(path); err == nil {
-				return resolved, nil
+		candidates = []candidate{{"edge", "msedge.exe"}, {"chrome", "chrome.exe"}, {"chromium", "chromium.exe"}}
+		for _, variable := range []string{"ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"} {
+			if root := os.Getenv(variable); root != "" {
+				candidates = append(candidates,
+					candidate{"edge", filepath.Join(root, "Microsoft", "Edge", "Application", "msedge.exe")},
+					candidate{"chrome", filepath.Join(root, "Google", "Chrome", "Application", "chrome.exe")},
+					candidate{"chromium", filepath.Join(root, "Chromium", "Application", "chrome.exe")},
+				)
 			}
 		}
+	case "linux":
+		candidates = []candidate{{"edge", "microsoft-edge"}, {"edge", "microsoft-edge-stable"}, {"chrome", "google-chrome"}, {"chrome", "google-chrome-stable"}, {"chromium", "chromium"}, {"chromium", "chromium-browser"}}
+	case "darwin":
+		candidates = []candidate{
+			{"edge", "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge"},
+			{"chrome", "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"},
+			{"chromium", "/Applications/Chromium.app/Contents/MacOS/Chromium"},
+		}
 	}
-	for _, name := range names {
-		if path, err := exec.LookPath(name); err == nil {
+	for _, candidate := range candidates {
+		if selection != "auto" && selection != candidate.kind {
+			continue
+		}
+		if path, err := exec.LookPath(candidate.path); err == nil {
 			return path, nil
 		}
 	}
-	if runtime.GOOS == "windows" {
-		for _, variable := range []string{"ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"} {
-			if root := os.Getenv(variable); root != "" {
-				for _, path := range []string{
-					filepath.Join(root, "Microsoft", "Edge", "Application", "msedge.exe"),
-					filepath.Join(root, "Google", "Chrome", "Application", "chrome.exe"),
-					filepath.Join(root, "Chromium", "Application", "chrome.exe"),
-				} {
-					if resolved, err := exec.LookPath(path); err == nil {
-						return resolved, nil
-					}
-				}
-			}
-		}
+	if selection != "auto" {
+		return "", fmt.Errorf("browser %q not found; install it, select another browser, or use --saml-file", selection)
 	}
 	return "", errors.New("no supported browser found; install Edge, Chrome, or Chromium, or use --saml-file")
 }
 
-func fetchBrowserSAML(parent context.Context, idpURL string, status io.Writer) (string, error) {
-	path, err := findBrowser()
+func fetchBrowserSAML(parent context.Context, idpURL, selection string, diagnostics bool, status io.Writer) (string, error) {
+	if selection == "windows-edge" {
+		return captureWSLEdge(parent, idpURL, diagnostics, status)
+	}
+	path, err := findBrowser(selection)
 	if err != nil {
 		return "", err
 	}
-	assertion, err := captureBrowserSAML(parent, idpURL, status, chromedp.ExecPath(path))
+	assertion, err := captureBrowserSAML(parent, idpURL, diagnostics, status, chromedp.ExecPath(path))
 	if err != nil {
 		return "", fmt.Errorf("%s: %w", filepath.Base(path), err)
 	}
@@ -169,21 +211,62 @@ func browserStartupReason(err error) string {
 	}
 }
 
-func captureBrowserSAML(parent context.Context, idpURL string, status io.Writer, options ...chromedp.ExecAllocatorOption) (string, error) {
+func handleBrowserRequest(executor context.Context, event *fetch.EventRequestPaused) (string, error) {
+	if event.ResourceType != network.ResourceTypeDocument || !isSAMLPost(event.Request) {
+		if err := fetch.ContinueRequest(event.RequestID).Do(executor); err != nil {
+			return "", errors.New("could not continue the browser sign-in")
+		}
+		return "", nil
+	}
+	body, err := browserPostData(executor, event)
+	// Use the SAML response for STS rather than also signing in to the console.
+	if stopErr := fetch.FailRequest(event.RequestID, network.ErrorReasonAborted).Do(executor); stopErr != nil {
+		return "", errors.New("could not stop the browser SAML form submission")
+	}
+	if err != nil {
+		return "", err
+	}
+	return assertionFromForm(body)
+}
+
+func captureBrowserSAML(parent context.Context, idpURL string, diagnostics bool, status io.Writer, options ...chromedp.ExecAllocatorOption) (string, error) {
 	launch, cancel := context.WithTimeout(parent, browserTimeout)
 	defer cancel()
+	var address browserAddress
 	options = append(options, chromedp.NoFirstRun, chromedp.NoDefaultBrowserCheck, chromedp.Flag("no-sandbox", false),
-		chromedp.Flag("disable-sync", true), chromedp.Flag("remote-debugging-address", "127.0.0.1"))
+		chromedp.Flag("disable-sync", true), chromedp.Flag("remote-debugging-address", "127.0.0.1"), chromedp.CombinedOutput(&address))
 	allocator, stop := chromedp.NewExecAllocator(launch, options...)
 	defer stop()
-	tab, closeTab := chromedp.NewContext(allocator, chromedp.WithErrorf(func(string, ...any) {}))
+	return captureBrowserTabs(allocator, launch, cancel, &address, idpURL, diagnostics, status)
+}
+
+func captureBrowserTabs(allocator, launch context.Context, cancel context.CancelFunc, address *browserAddress, idpURL string, diagnostics bool, status io.Writer, options ...chromedp.ContextOption) (string, error) {
+	options = append(options, chromedp.WithErrorf(func(string, ...any) {}))
+	tab, closeTab := chromedp.NewContext(allocator, options...)
 	defer closeTab()
 
-	requests := make(chan *fetch.EventRequestPaused, 8)
-	chromedp.ListenTarget(tab, func(event any) {
-		if paused, ok := event.(*fetch.EventRequestPaused); ok {
+	requests := make(chan *fetch.EventRequestPaused, 16)
+	var diagnosticMessages chan string
+	if diagnostics {
+		diagnosticMessages = make(chan string, 16)
+	}
+	report := func(message string) {
+		if message != "" {
 			select {
-			case requests <- paused:
+			case diagnosticMessages <- message:
+			default:
+			}
+		}
+	}
+	chromedp.ListenTarget(tab, func(event any) {
+		switch event := event.(type) {
+		case *network.EventRequestWillBeSent:
+			if diagnostics {
+				report(browserPOSTDiagnostic(event))
+			}
+		case *fetch.EventRequestPaused:
+			select {
+			case requests <- event:
 			case <-tab.Done():
 			default:
 				cancel()
@@ -200,35 +283,74 @@ func captureBrowserSAML(parent context.Context, idpURL string, status io.Writer,
 	if err := chromedp.Run(tab); err != nil {
 		return "", fmt.Errorf("could not start browser sign-in: %s; use --saml-file if unavailable", browserStartupReason(err))
 	}
-	if err := chromedp.Run(tab, network.Enable().WithMaxPostDataSize(maxSAMLFormSize), fetch.Enable().WithPatterns(patterns)); err != nil {
+	enableCapture := func(watched context.Context) error {
+		return chromedp.Run(watched, network.Enable().WithMaxPostDataSize(maxSAMLFormSize), fetch.Enable().WithPatterns(patterns))
+	}
+	if err := enableCapture(tab); err != nil {
 		return "", errors.New("browser started, but could not enable SAML form handling through DevTools; check browser policy or use --saml-file")
 	}
-	fmt.Fprintln(status, "Complete sign-in and MFA in the browser window.")
+	state := chromedp.FromContext(tab)
+	sessions, err := address.dial(launch)
+	if err != nil {
+		return "", err
+	}
+	defer sessions.conn.Close()
+	// Install Fetch before resuming new pages so even an immediate SAML POST is observed.
+	if err := target.SetAutoAttach(true, true).WithFlatten(true).WithFilter(target.Filter{{Type: "page"}, {Exclude: true}}).Do(cdp.WithExecutor(launch, sessions.executor(""))); err != nil {
+		return "", errors.New("could not enable SAML capture in new browser tabs; check browser policy or use --saml-file")
+	}
+	if diagnostics {
+		fmt.Fprintln(status, "Browser diagnostic: watching sign-in tabs for Tencent Cloud document POSTs")
+	}
+	fmt.Fprintln(status, "Choose your account and complete sign-in and any MFA in the browser window.")
 	navigation := make(chan error, 1)
-	go func() { navigation <- chromedp.Run(tab, chromedp.Navigate(idpURL)) }()
-	executor := cdp.WithExecutor(tab, chromedp.FromContext(tab).Target)
+	executor := cdp.WithExecutor(tab, state.Target)
+	go func() {
+		// Start navigation without waiting for a page load: redirects or the intercepted SAML POST can replace it.
+		_, _, errorText, err := page.Navigate(idpURL).Do(executor)
+		if err != nil || (errorText != "" && errorText != "net::ERR_ABORTED") {
+			navigation <- errors.New("could not open the IdP application URL in the browser")
+		}
+	}()
 	for {
 		select {
+		case message := <-diagnosticMessages:
+			fmt.Fprintln(status, "Browser diagnostic:", message)
 		case err := <-navigation:
-			if err != nil {
-				return "", errors.New("could not open the IdP application URL in the browser")
+			return "", err
+		case sessionEvent := <-sessions.events:
+			switch event := sessionEvent.value.(type) {
+			case *target.EventAttachedToTarget:
+				if !event.WaitingForDebugger || event.TargetInfo == nil || event.TargetInfo.Type != "page" {
+					continue
+				}
+				popup := cdp.WithExecutor(launch, sessions.executor(event.SessionID))
+				if err := fetch.Enable().WithPatterns(patterns).Do(popup); err != nil {
+					return "", errors.New("could not enable SAML capture in the new sign-in tab")
+				}
+				if err := cdpruntime.RunIfWaitingForDebugger().Do(popup); err != nil {
+					return "", errors.New("could not resume the new sign-in tab")
+				}
+				if diagnostics {
+					fmt.Fprintln(status, "Browser diagnostic: now watching a new sign-in tab")
+				}
+			case *fetch.EventRequestPaused:
+				if diagnostics && event.ResourceType == network.ResourceTypeDocument && isSAMLPost(event.Request) {
+					u, _ := url.Parse(event.Request.URL)
+					fmt.Fprintf(status, "Browser diagnostic: new-tab POST to supported SAML capture endpoint %q\n", u.Hostname()+u.EscapedPath())
+				}
+				assertion, err := handleBrowserRequest(cdp.WithExecutor(launch, sessions.executor(sessionEvent.session)), event)
+				if assertion != "" || err != nil {
+					return assertion, err
+				}
 			}
 		case event := <-requests:
-			if event.ResourceType != network.ResourceTypeDocument || !isSAMLPost(event.Request) {
-				if err := fetch.ContinueRequest(event.RequestID).Do(executor); err != nil {
-					return "", errors.New("could not continue the browser sign-in")
-				}
-				continue
+			assertion, err := handleBrowserRequest(executor, event)
+			if assertion != "" || err != nil {
+				return assertion, err
 			}
-			body, err := browserPostData(executor, event)
-			// Use the SAML response for STS rather than also signing in to the console.
-			if stopErr := fetch.FailRequest(event.RequestID, network.ErrorReasonAborted).Do(executor); stopErr != nil {
-				return "", errors.New("could not stop the browser SAML form submission")
-			}
-			if err != nil {
-				return "", err
-			}
-			return assertionFromForm(body)
+		case <-sessions.done:
+			return "", errors.New("browser sign-in ended before a Tencent Cloud SAML submission")
 		case <-tab.Done():
 			if errors.Is(launch.Err(), context.DeadlineExceeded) {
 				return "", errors.New("browser sign-in timed out waiting for a Tencent Cloud SAML submission")

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
@@ -16,12 +17,14 @@ import (
 
 const usage = `Usage:
   saml2tencentcloud configure [flags]
+  saml2tencentcloud profiles [list | show [name]]
   saml2tencentcloud login [flags]
+  saml2tencentcloud import-credentials [flags]
   saml2tencentcloud exec [flags] -- command [args...]
   saml2tencentcloud version
 
 configure saves named profiles containing non-secret Tencent Cloud settings.
-login writes temporary credentials as JSON to stdout.
+login saves temporary credentials to the TCCLI credential file.
 exec passes temporary credentials to a child process without writing them to disk.
 Use 'saml2tencentcloud <command> --help' to see available flags.`
 
@@ -84,9 +87,21 @@ func runWithBrowser(ctx context.Context, args []string, stdin io.Reader, stdout,
 			return fail(code, err)
 		}
 		return code
+	case "profiles":
+		code, err := runProfiles(args[1:], stdout, store)
+		if err != nil {
+			return fail(code, err)
+		}
+		return code
+	case "import-credentials":
+		code, err := importCredentials(args[1:], stdin, stdout)
+		if err != nil {
+			return fail(code, err)
+		}
+		return code
 	case "login", "exec":
 	default:
-		return fail(2, errors.New("expected configure, login, exec, or version; see --help"))
+		return fail(2, errors.New("unknown command; see --help"))
 	}
 
 	flags := commandFlags(args[0])
@@ -94,9 +109,22 @@ func runWithBrowser(ctx context.Context, args []string, stdin io.Reader, stdout,
 	overrides.bindFlags(flags)
 	name := flags.String("profile", defaultProfileName, "Named profile to load")
 	noProfile := flags.Bool("no-profile", false, "Ignore saved profiles and use explicit flags")
+	browserChoice := flags.String("browser", defaultBrowser(), "Browser for sign-in: auto, edge, chrome, chromium, or windows-edge (WSL only)")
+	browserDiagnostics := flags.Bool("browser-diagnostics", false, "Report Tencent Cloud form destinations and new browser tabs without logging credentials")
 	assertionFile := flags.String("saml-file", "-", "Use a SAML file instead of browser sign-in; '-' reads stdin")
+	var tccliProfile, wslDistro string
+	var overwriteCredentials, jsonOutput bool
+	if args[0] == "login" {
+		flags.StringVar(&tccliProfile, "tccli-profile", defaultProfileName, "TCCLI profile to write (separate from --profile)")
+		flags.BoolVar(&overwriteCredentials, "overwrite-credentials", false, "Replace an existing TCCLI credential file not managed by this tool")
+		flags.BoolVar(&jsonOutput, "json", false, "Write credentials to stdout instead of saving them (secrets in output)")
+		flags.StringVar(&wslDistro, "wsl", "", "Also save credentials inside WSL; omit the value for the default distribution")
+	}
 
 	options := args[1:]
+	if args[0] == "login" {
+		options = normalizeLoginFlags(options, flags)
+	}
 	var command []string
 	if args[0] == "exec" {
 		for i, arg := range options {
@@ -114,23 +142,30 @@ func runWithBrowser(ctx context.Context, args []string, stdin io.Reader, stdout,
 	} else if err != nil || flags.NArg() != 0 {
 		return fail(2, errors.New("invalid flags; see command --help"))
 	}
+	if !validBrowser(*browserChoice) {
+		return fail(2, errors.New("--browser must be auto, edge, chrome, chromium, or windows-edge"))
+	}
 	if args[0] == "exec" && (len(command) == 0 || command[0] == "") {
 		return fail(2, errors.New("exec requires -- followed by a command"))
 	}
-	var explicitProfile, explicitSAML bool
-	flags.Visit(func(f *flag.Flag) {
-		switch f.Name {
-		case "profile":
-			explicitProfile = true
-		case "saml-file":
-			explicitSAML = true
+	explicit := make(map[string]bool)
+	flags.Visit(func(f *flag.Flag) { explicit[f.Name] = true })
+	var wslImport *exec.Cmd
+	if explicit["wsl"] {
+		if jsonOutput {
+			return fail(2, errors.New("--wsl cannot be combined with --json"))
 		}
-	})
-	if *noProfile && explicitProfile {
+		var err error
+		wslImport, err = prepareWSLImport(ctx, wslDistro, tccliProfile)
+		if err != nil {
+			return fail(2, err)
+		}
+	}
+	if *noProfile && explicit["profile"] {
 		return fail(2, errors.New("--no-profile cannot be combined with --profile"))
 	}
 	settings := defaultSettings()
-	if !*noProfile && (store.dir != "" || explicitProfile) {
+	if !*noProfile && (store.dir != "" || explicit["profile"]) {
 		if err := validateProfileName(*name); err != nil {
 			return fail(2, err)
 		}
@@ -140,7 +175,7 @@ func runWithBrowser(ctx context.Context, args []string, stdin io.Reader, stdout,
 		if err != nil {
 			return fail(1, err)
 		}
-		if explicitProfile && !found {
+		if explicit["profile"] && !found {
 			return fail(1, fmt.Errorf("profile %q not found; run saml2tencentcloud configure --profile %s", *name, *name))
 		}
 	}
@@ -152,6 +187,30 @@ func runWithBrowser(ctx context.Context, args []string, stdin io.Reader, stdout,
 		return fail(2, errors.New("--saml-file must not be empty"))
 	}
 
+	var credentialPath string
+	if args[0] == "login" && !jsonOutput {
+		var err error
+		credentialPath, err = tccliCredentialPath(tccliProfile)
+		if err != nil {
+			return fail(2, err)
+		}
+		if err := checkCredentialDestination(credentialPath, overwriteCredentials); err != nil {
+			input := rolePromptInput(stdin)
+			if !errors.Is(err, errUnmanagedCredentials) || explicit["tccli-profile"] || explicit["overwrite-credentials"] || input == nil {
+				return fail(1, err)
+			}
+			reader := bufio.NewReaderSize(input, 128)
+			fmt.Fprint(stderr, "Warning: login will replace the entire default TCCLI credential file, including any existing keys or SSO settings. Continue? [y/N]: ")
+			line, readErr := reader.ReadSlice('\n')
+			answer := strings.ToLower(strings.TrimSpace(string(line)))
+			if readErr != nil || (answer != "y" && answer != "yes") {
+				return fail(1, errors.New("login canceled; existing TCCLI credentials were not changed"))
+			}
+			stdin = reader
+			overwriteCredentials = true
+		}
+	}
+
 	var child *exec.Cmd
 	if len(command) > 0 {
 		child = exec.CommandContext(ctx, command[0], command[1:]...)
@@ -159,11 +218,11 @@ func runWithBrowser(ctx context.Context, args []string, stdin io.Reader, stdout,
 			return fail(1, fmt.Errorf("find child command: %w", child.Err))
 		}
 	}
-	inBrowser := settings.IDPURL != "" && !explicitSAML
+	inBrowser := settings.IDPURL != "" && !explicit["saml-file"]
 	var assertion string
 	var err error
 	if inBrowser {
-		assertion, err = browser(ctx, settings.IDPURL, stderr)
+		assertion, err = browser(ctx, settings.IDPURL, *browserChoice, *browserDiagnostics, stderr)
 	} else {
 		assertion, err = readAssertion(*assertionFile, stdin)
 	}
@@ -193,8 +252,27 @@ func runWithBrowser(ctx context.Context, args []string, stdin io.Reader, stdout,
 		return fail(1, err)
 	}
 	if child == nil {
-		if err := json.NewEncoder(stdout).Encode(creds); err != nil {
-			return fail(1, errors.New("could not write credential output"))
+		if jsonOutput {
+			if err := json.NewEncoder(stdout).Encode(creds); err != nil {
+				return fail(1, errors.New("could not write credential output"))
+			}
+			return 0
+		}
+		if err := saveTCCLICredentials(credentialPath, settings.Region, creds, overwriteCredentials); err != nil {
+			return fail(1, fmt.Errorf("save TCCLI credentials: %w", err))
+		}
+		printCredentialSave(stdout, tccliProfile, credentialPath, creds.Expiration)
+		if wslImport != nil {
+			wslPath, err := transferToWSL(wslImport, settings.Region, creds)
+			if err != nil {
+				return fail(1, fmt.Errorf("Windows credentials were saved, but WSL sync failed: %w", err))
+			}
+			if wslDistro == "" {
+				fmt.Fprintf(stdout, "Saved temporary credentials to TCCLI profile %q in the default WSL distribution.\n", tccliProfile)
+			} else {
+				fmt.Fprintf(stdout, "Saved temporary credentials to TCCLI profile %q in WSL distribution %q.\n", tccliProfile, wslDistro)
+			}
+			fmt.Fprintln(stdout, "WSL credential file:", wslPath)
 		}
 		return 0
 	}
