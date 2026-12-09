@@ -83,7 +83,7 @@ saml2tencentcloud profiles show work
 
 On Windows or Linux, install Microsoft Edge, Google Chrome, or Chromium and use the CLI from a graphical session. The CLI starts an isolated temporary browser profile; no browser driver download or IdP-specific plugin is needed. Complete sign-in and MFA in the browser. The CLI reads the standard SAML form handoff to Tencent Cloud's China or international sign-in endpoint in the sign-in tab and keeps the response in memory for the STS exchange.
 
-The native Windows CLI launches Edge directly without requiring Windows PowerShell 5.1. It waits for the isolated browser to be ready even if the Edge launcher has already exited successfully. It passes an empty `__COMPAT_LAYER` to Edge when the value is unset, empty, or `RunAsInvoker`, leaving the shell environment unchanged. On startup failure, `--browser-diagnostics` reports Edge's exit code if the launcher has exited.
+On Windows, browser sign-in works from PowerShell 7 without Windows PowerShell 5.1.
 
 If browser startup fails, the CLI names the browser it selected and reports a reason without printing raw browser logs. If your organization permits local browser automation, try another installed browser with `saml2tencentcloud login --profile work --browser chrome`. Both `login` and `exec` default to `windows-edge` inside WSL and `edge` elsewhere. Use `--browser` to select `edge`, `chrome`, `chromium`, `windows-edge` (WSL only), or `auto` to discover an installed native browser. This does not change your system's default browser. If browser automation is unavailable or disallowed, use the file/stdin fallback.
 
