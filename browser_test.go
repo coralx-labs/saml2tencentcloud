@@ -145,11 +145,15 @@ func TestBrowserCapturesSAMLInOriginalAndNewTabs(t *testing.T) {
 	})
 	mux.HandleFunc("/submit", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		fmt.Fprintf(w, `<form id="handoff" method="post" action="https://www.tencentcloud.com/login/saml?example=private"><input type="hidden" name="SAMLResponse" value="%s"></form><script>document.getElementById('handoff').submit()</script>`, assertion)
+		fmt.Fprintf(w, `<form id="handoff" method="post" action="https://www.tencentcloud.com/zh/account/login/saml?example=private"><input type="hidden" name="SAMLResponse" value="%s"></form><script>document.getElementById('handoff').submit()</script>`, assertion)
+	})
+	mux.HandleFunc("/xhr", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		fmt.Fprintf(w, `<script>fetch('https://www.tencentcloud.com/login/saml?example=private',{method:'POST',mode:'no-cors',body:new URLSearchParams({SAMLResponse:%q})})</script>`, assertion)
 	})
 	server := httptest.NewServer(mux)
 	defer server.Close()
-	for _, tc := range []struct{ name, path string }{{"original tab", "/submit"}, {"new tab", "/popup"}} {
+	for _, tc := range []struct{ name, path string }{{"original tab", "/submit"}, {"new tab", "/popup"}, {"XHR POST", "/xhr"}} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 			defer cancel()
@@ -169,8 +173,9 @@ func TestBrowserCapturesSAMLInOriginalAndNewTabs(t *testing.T) {
 			if err != nil || got != assertion {
 				t.Fatalf("expected the intact synthetic SAML response, got error %v and status %q", err, status.String())
 			}
-			if tc.path == "/popup" && !strings.Contains(status.String(), "now watching a new sign-in tab") {
-				t.Fatal("popup was not reported")
+			if tc.path == "/popup" && (!strings.Contains(status.String(), "now watching a new sign-in tab") ||
+				!strings.Contains(status.String(), `new-tab Tencent Cloud Document POST: "www.tencentcloud.com/zh/account/login/saml"`)) {
+				t.Fatalf("popup diagnostic did not report its Tencent Cloud POST: %s", status.String())
 			}
 		})
 	}
@@ -201,10 +206,12 @@ func TestBrowserPOSTDiagnosticReportsOnlyTencentDocumentDestinations(t *testing.
 		kind   network.ResourceType
 		want   string
 	}{
-		{"https://cloud.tencent.com/login/saml?token=private#hidden", network.ResourceTypeDocument, `Tencent Cloud document POST: "cloud.tencent.com/login/saml" (matches a supported SAML capture endpoint)`},
-		{"https://sso.tencentcloud.com/login/choose?account=private", network.ResourceTypeDocument, `Tencent Cloud document POST: "sso.tencentcloud.com/login/choose" (not a supported SAML capture endpoint)`},
+		{"https://cloud.tencent.com/login/saml?token=private#hidden", network.ResourceTypeDocument, `Tencent Cloud Document POST: "cloud.tencent.com/login/saml" (matches a supported SAML capture endpoint)`},
+		{"https://www.tencentcloud.com/login/saml", network.ResourceTypeXHR, `Tencent Cloud XHR POST: "www.tencentcloud.com/login/saml" (matches a supported SAML capture endpoint)`},
+		{"https://www.tencentcloud.com/zh/account/login/saml", network.ResourceTypeDocument, `Tencent Cloud Document POST: "www.tencentcloud.com/zh/account/login/saml" (matches a supported SAML capture endpoint)`},
+		{"https://sso.tencentcloud.com/login/choose?account=private", network.ResourceTypeDocument, `Tencent Cloud Document POST: "sso.tencentcloud.com/login/choose" (not a supported SAML capture endpoint)`},
 		{"https://www.tencentcloud.com.evil.invalid/login/saml", network.ResourceTypeDocument, ""},
-		{"https://cloud.tencent.com/login/saml", network.ResourceTypeXHR, ""},
+		{"https://cloud.tencent.com/login/saml", network.ResourceTypeXHR, `Tencent Cloud XHR POST: "cloud.tencent.com/login/saml" (matches a supported SAML capture endpoint)`},
 	} {
 		event := &network.EventRequestWillBeSent{Type: tc.kind, Request: &network.Request{
 			Method: http.MethodPost, URL: tc.target,
@@ -224,6 +231,9 @@ func TestBrowserSAMLFormIsScopedAndUnchanged(t *testing.T) {
 	}{
 		{http.MethodPost, "https://cloud.tencent.com/login/saml?s_url=allowed", true},
 		{http.MethodPost, "https://www.tencentcloud.com/login/saml", true},
+		{http.MethodPost, "https://www.tencentcloud.com/zh/account/login/saml", true},
+		{http.MethodPost, "https://cloud.tencent.com/zh/account/login/saml", false},
+		{http.MethodPost, "https://www.tencentcloud.com/en/account/login/saml", false},
 		{http.MethodGet, "https://cloud.tencent.com/login/saml", false},
 		{http.MethodPost, "https://cloud.tencent.com.example.invalid/login/saml", false},
 		{http.MethodPost, "https://cloud.tencent.com/login/saml/other", false},

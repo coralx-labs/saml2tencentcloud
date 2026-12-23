@@ -81,7 +81,7 @@ saml2tencentcloud profiles show work
 
 ## Browser sign-in and role selection
 
-On Windows or Linux, install Microsoft Edge, Google Chrome, or Chromium and use the CLI from a graphical session. The CLI starts an isolated temporary browser profile; no browser driver download or IdP-specific plugin is needed. Complete sign-in and MFA in the browser. The CLI reads the standard SAML form handoff to Tencent Cloud's China or international sign-in endpoint in the sign-in tab and keeps the response in memory for the STS exchange.
+On Windows or Linux, install Microsoft Edge, Google Chrome, or Chromium and use the CLI from a graphical session. The CLI starts an isolated temporary browser profile; no browser driver download or IdP-specific plugin is needed. Complete sign-in and MFA in the browser. The CLI reads the SAML form handoff to Tencent Cloud's China or international sign-in endpoint in the sign-in tab, including its localized `/zh/account/login/saml` endpoint, and keeps the response in memory for the STS exchange.
 
 On Windows, browser sign-in works from PowerShell 7 without Windows PowerShell 5.1.
 
@@ -97,7 +97,7 @@ If Edge reaches the Tencent Cloud console but the CLI is still waiting, retry wi
 saml2tencentcloud login --profile work --browser-diagnostics
 ```
 
-The diagnostic output goes to stderr. It reports the host and path of Tencent Cloud document POSTs in the original tab, when a new tab is being watched, and when that tab submits to a supported SAML endpoint. It does not print query strings, cookies, headers, or form bodies. Matching a supported endpoint does not prove that the POST contained a valid SAML response. Review paths for internal identifiers before sharing any output.
+The diagnostic output goes to stderr. It reports the resource type, host, and path of Tencent Cloud POSTs in the original tab and watched new tabs. It does not print query strings, cookies, headers, or form bodies. Matching a supported endpoint does not prove that the POST contained a valid SAML response. Review paths for internal identifiers before sharing any output.
 
 ### Sign in to Tencent Cloud with Microsoft Entra ID
 

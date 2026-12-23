@@ -28,15 +28,16 @@ import (
 var samlHosts = [...]string{"cloud.tencent.com", "www.tencentcloud.com"}
 
 const (
-	samlReplyPath   = "/login/saml"
-	maxSAMLFormSize = 3*maxAssertionSize + 4096
-	browserTimeout  = 5 * time.Minute
+	samlReplyPath          = "/login/saml"
+	samlLocalizedReplyPath = "/zh/account/login/saml"
+	maxSAMLFormSize        = 3*maxAssertionSize + 4096
+	browserTimeout         = 5 * time.Minute
 )
 
 type browserLoginFunc func(context.Context, string, string, bool, io.Writer) (string, error)
 
 func browserPOSTDiagnostic(event *network.EventRequestWillBeSent) string {
-	if event.Type != network.ResourceTypeDocument || event.Request == nil || event.Request.Method != http.MethodPost {
+	if event.Request == nil || event.Request.Method != http.MethodPost {
 		return ""
 	}
 	u, err := url.Parse(event.Request.URL)
@@ -58,7 +59,7 @@ func browserPOSTDiagnostic(event *network.EventRequestWillBeSent) string {
 	if isSAMLPost(event.Request) {
 		match = "matches a supported SAML capture endpoint"
 	}
-	return fmt.Sprintf("Tencent Cloud document POST: %q (%s)", host+path, match)
+	return fmt.Sprintf("Tencent Cloud %s POST: %q (%s)", event.Type, host+path, match)
 }
 
 func validBrowser(name string) bool {
@@ -83,12 +84,17 @@ func isSAMLPost(request *network.Request) bool {
 		return false
 	}
 	u, err := url.Parse(request.URL)
-	if err != nil || u.Scheme != "https" || u.User != nil || u.EscapedPath() != samlReplyPath ||
+	if err != nil || u.Scheme != "https" || u.User != nil ||
 		(u.Port() != "" && u.Port() != "443") {
 		return false
 	}
-	for _, host := range samlHosts {
-		if strings.EqualFold(u.Hostname(), host) {
+	host := strings.ToLower(u.Hostname())
+	for _, allowedHost := range samlHosts {
+		if host != allowedHost {
+			continue
+		}
+		if u.EscapedPath() == samlReplyPath ||
+			(host == "www.tencentcloud.com" && u.EscapedPath() == samlLocalizedReplyPath) {
 			return true
 		}
 	}
@@ -218,7 +224,7 @@ func browserStartupReason(err error) string {
 }
 
 func handleBrowserRequest(executor context.Context, event *fetch.EventRequestPaused) (string, error) {
-	if event.ResourceType != network.ResourceTypeDocument || !isSAMLPost(event.Request) {
+	if !isSAMLPost(event.Request) {
 		if err := fetch.ContinueRequest(event.RequestID).Do(executor); err != nil {
 			return "", errors.New("could not continue the browser sign-in")
 		}
@@ -266,11 +272,10 @@ func captureBrowserTabs(allocator, launch context.Context, cancel context.Cancel
 	}
 	chromedp.ListenTarget(tab, func(event any) {
 		switch event := event.(type) {
-		case *network.EventRequestWillBeSent:
-			if diagnostics {
-				report(browserPOSTDiagnostic(event))
-			}
 		case *fetch.EventRequestPaused:
+			if diagnostics {
+				report(browserPOSTDiagnostic(&network.EventRequestWillBeSent{Type: event.ResourceType, Request: event.Request}))
+			}
 			select {
 			case requests <- event:
 			case <-tab.Done():
@@ -281,10 +286,23 @@ func captureBrowserTabs(allocator, launch context.Context, cancel context.Cancel
 	})
 	var patterns []*fetch.RequestPattern
 	for _, host := range samlHosts {
-		endpoint := "https://" + host + samlReplyPath
-		patterns = append(patterns,
-			&fetch.RequestPattern{URLPattern: endpoint, RequestStage: fetch.RequestStageRequest},
-			&fetch.RequestPattern{URLPattern: endpoint + `\?*`, RequestStage: fetch.RequestStageRequest})
+		paths := []string{samlReplyPath}
+		if host == "www.tencentcloud.com" {
+			paths = append(paths, samlLocalizedReplyPath)
+		}
+		for _, replyPath := range paths {
+			endpoint := "https://" + host + replyPath
+			patterns = append(patterns,
+				&fetch.RequestPattern{URLPattern: endpoint, RequestStage: fetch.RequestStageRequest},
+				&fetch.RequestPattern{URLPattern: endpoint + `\?*`, RequestStage: fetch.RequestStageRequest})
+		}
+	}
+	if diagnostics {
+		for _, host := range []string{"tencentcloud.com", "tencent.com"} {
+			patterns = append(patterns,
+				&fetch.RequestPattern{URLPattern: "https://" + host + "/*", RequestStage: fetch.RequestStageRequest},
+				&fetch.RequestPattern{URLPattern: "https://*." + host + "/*", RequestStage: fetch.RequestStageRequest})
+		}
 	}
 	if err := chromedp.Run(tab); err != nil {
 		return "", fmt.Errorf("could not start browser sign-in: %s; use --saml-file if unavailable", browserStartupReason(err))
@@ -306,7 +324,7 @@ func captureBrowserTabs(allocator, launch context.Context, cancel context.Cancel
 		return "", errors.New("could not enable SAML capture in new browser tabs; check browser policy or use --saml-file")
 	}
 	if diagnostics {
-		fmt.Fprintln(status, "Browser diagnostic: watching sign-in tabs for Tencent Cloud document POSTs")
+		fmt.Fprintln(status, "Browser diagnostic: watching sign-in tabs for Tencent Cloud POSTs")
 	}
 	fmt.Fprintln(status, "Choose your account and complete sign-in and any MFA in the browser window.")
 	navigation := make(chan error, 1)
@@ -341,9 +359,10 @@ func captureBrowserTabs(allocator, launch context.Context, cancel context.Cancel
 					fmt.Fprintln(status, "Browser diagnostic: now watching a new sign-in tab")
 				}
 			case *fetch.EventRequestPaused:
-				if diagnostics && event.ResourceType == network.ResourceTypeDocument && isSAMLPost(event.Request) {
-					u, _ := url.Parse(event.Request.URL)
-					fmt.Fprintf(status, "Browser diagnostic: new-tab POST to supported SAML capture endpoint %q\n", u.Hostname()+u.EscapedPath())
+				if diagnostics {
+					if message := browserPOSTDiagnostic(&network.EventRequestWillBeSent{Type: event.ResourceType, Request: event.Request}); message != "" {
+						fmt.Fprintln(status, "Browser diagnostic: new-tab", message)
+					}
 				}
 				assertion, err := handleBrowserRequest(cdp.WithExecutor(launch, sessions.executor(sessionEvent.session)), event)
 				if assertion != "" || err != nil {
